@@ -4286,6 +4286,44 @@ function prNewGoal(instrument, sectionId, action, due) {
     stage: 'start', status: 'active', helperSongIds: [] };
 }
 
+// ── Метроном: чистый тайминг (план PRACTICE-OS, Ч12)
+// Размер 4/4, первая доля акцентирована. Режим задаёт, сколько тактов звучит и сколько молчит.
+// Времена щелчков считаются от абсолютного такта 0, поэтому тишина не сдвигает сетку.
+const MTR_MIN_BPM = 40, MTR_MAX_BPM = 240, MTR_DEFAULT_BPM = 100;
+const MTR_BEATS_PER_BAR = 4;
+const MTR_MODES = [
+  { id: 'none', label: 'Без пропаданий', sound: 4, silent: 0 },
+  { id: '3-1', label: '3 такта звучит, 1 молчит', sound: 3, silent: 1 },
+  { id: '2-2', label: '2 такта звучит, 2 молчит', sound: 2, silent: 2 },
+  { id: '1-3', label: '1 такт звучит, 3 молчит', sound: 1, silent: 3 },
+];
+
+function mtrMode(id) { return MTR_MODES.find(m => m.id === id) || MTR_MODES[0]; }
+function mtrClampBpm(v) {
+  const n = Math.round(Number(v));
+  if (!Number.isFinite(n)) return MTR_DEFAULT_BPM;
+  return Math.min(MTR_MAX_BPM, Math.max(MTR_MIN_BPM, n));
+}
+function mtrBeatLen(bpm) { return 60 / mtrClampBpm(bpm); }
+// Молчит только хвост цикла: сначала `sound` тактов звучат, затем `silent` тактов тишины.
+function mtrBarSilent(modeId, barIndex) {
+  const m = mtrMode(modeId), cycle = m.sound + m.silent;
+  if (!m.silent) return false;
+  const i = ((Math.trunc(barIndex) % cycle) + cycle) % cycle;
+  return i >= m.sound;
+}
+// Щелчки тактов startBar…startBar+barCount-1; time — секунды от абсолютного такта 0.
+function mtrClickTimes(bpm, modeId, startBar, barCount) {
+  const beat = mtrBeatLen(bpm), out = [];
+  for (let bar = startBar; bar < startBar + barCount; bar++) {
+    if (mtrBarSilent(modeId, bar)) continue;
+    for (let b = 0; b < MTR_BEATS_PER_BAR; b++) {
+      out.push({ bar, beat: b, time: ((bar * MTR_BEATS_PER_BAR) + b) * beat, accent: b === 0 });
+    }
+  }
+  return out;
+}
+
 // ── Действия
 function prOpenForm(form) { prForm = form; prMsg = null; renderPractice('f-title'); }
 function prSubmit() {
