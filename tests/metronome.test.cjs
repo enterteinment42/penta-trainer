@@ -1,28 +1,31 @@
 // Тесты метронома (план PRACTICE-OS, Ч12): чистый тайминг из настоящего index.html.
 // Никакой сети и звука: проверяем только арифметику щелчков.
-const test = require('node:test');
+const { test, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { JSDOM, VirtualConsole } = require('jsdom');
 
 const HTML = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
+const LIVE = [];
+afterEach(() => { while (LIVE.length) { try { LIVE.pop().close(); } catch (e) {} } });
 
-function open() {
+function open(storage = {}) {
   const errors = [];
   const vc = new VirtualConsole();
   vc.on('jsdomError', e => errors.push(e.message));
   const dom = new JSDOM(HTML, {
-    url: 'https://penta.test/', runScripts: 'dangerously', pretendToBeVisual: true, virtualConsole: vc,
+    url: 'https://penta.test/', runScripts: 'dangerously', pretendToBeVisual: false, virtualConsole: vc,
     beforeParse(w) {
       const fixed = new Date(2026, 11, 23, 12).getTime();
       const D = w.Date;
       w.Date = class extends D { constructor(...a) { a.length ? super(...a) : super(fixed); } static now() { return fixed; } };
       w.URL.createObjectURL = () => 'blob:test';
       w.URL.revokeObjectURL = () => {};
+      for (const [k, v] of Object.entries(storage)) w.localStorage.setItem(k, v);
     },
   });
-  const w = dom.window;
+  const w = dom.window; LIVE.push(w);
   // const-объявления скрипта живут в лексической области окна, а не в его свойствах
   const val = name => w.eval(name);
   return { w, errors, val };
@@ -33,10 +36,10 @@ const near = (a, b, msg) => assert.ok(Math.abs(a - b) < 1e-9, `${msg}: ${a} ≠ 
 test('режимы: четыре штуки, метки и длины цикла как в требовании', () => {
   const { val, errors } = open();
   const modes = val('MTR_MODES');
-  assert.deepEqual(modes.map(m => m.id), ['none', '3-1', '2-2', '1-3']);
-  assert.deepEqual(modes.map(m => m.label),
+  assert.deepEqual(Array.from(modes, m => m.id), ['none', '3-1', '2-2', '1-3']);
+  assert.deepEqual(Array.from(modes, m => m.label),
     ['Без пропаданий', '3 такта звучит, 1 молчит', '2 такта звучит, 2 молчит', '1 такт звучит, 3 молчит']);
-  assert.deepEqual(modes.map(m => [m.sound, m.silent]), [[4, 0], [3, 1], [2, 2], [1, 3]]);
+  assert.deepEqual(Array.from(modes, m => [m.sound, m.silent]), [[4, 0], [3, 1], [2, 2], [1, 3]]);
   assert.deepEqual([val('MTR_MIN_BPM'), val('MTR_MAX_BPM'), val('MTR_DEFAULT_BPM')], [40, 240, 100]);
   assert.deepEqual(errors, []);
 });
@@ -94,12 +97,12 @@ test('mtrClickTimes: времена считаются от абсолютног
   const { w } = open();
   const bpm = 120, beat = 60 / bpm;
   const clicks = w.mtrClickTimes(bpm, 'none', 5, 2);
-  assert.deepEqual(clicks.map(c => c.bar), [5, 5, 5, 5, 6, 6, 6, 6]);
+  assert.deepEqual([...clicks.map(c => c.bar)], [5, 5, 5, 5, 6, 6, 6, 6]);
   clicks.forEach((c, i) => near(c.time, ((5 * 4) + i) * beat, 'абсолютное время'));
   const shifted = w.mtrClickTimes(bpm, 'none', 0, 1);
   near(shifted[0].time, 0, 'нулевой такт начинается с 0');
   const silentBar = w.mtrClickTimes(bpm, '3-1', 3, 1);
-  assert.deepEqual(silentBar, [], 'тихий такт не даёт щелчков');
+  assert.equal(silentBar.length, 0, 'тихий такт не даёт щелчков');
 });
 
 test('mtrClickTimes: после тишины первый щелчок точно в долю — 40, 180 и 240 bpm', () => {
@@ -120,7 +123,7 @@ test('mtrClickTimes: после тишины первый щелчок точн�
       for (let bar = 0; bar < cycle * 3; bar++) {
         const prevSilent = w.mtrBarSilent(id, bar - 1);
         const first = clicks.find(c => c.bar === bar && c.beat === 0);
-        if (prevSilent) {
+        if (prevSilent && !w.mtrBarSilent(id, bar)) {
           assert.ok(first, `${bpm}/${id}: после тишины такт ${bar} звучит`);
           near(first.time, bar * 4 * 60 / bpm, `${bpm}/${id}: возврат в долю после тишины`);
           near(first.time / beat, bar * 4, `${bpm}/${id}: целое число долей от нуля`);
@@ -133,4 +136,115 @@ test('mtrClickTimes: после тишины первый щелчок точн�
       }
     }
   }
+});
+
+// ── Ч2: настройки метронома у песни и блок в карточке задания
+const PRKEY = 'penta-trainer-practice';
+function prStateRaw(songs, sections, goals) {
+  return JSON.stringify({ version: 1, revision: 0, selectedInstrument: 'guitar',
+    focusByInstrument: { guitar: null, bass: null, drums: null }, songs, sections, goals, questions: [] });
+}
+const OLD_SONG = { id: 's1', title: 'Старая песня', instrument: 'guitar', archived: false };
+const OLD_SECTION = { id: 'sec1', songId: 's1', label: 'Целиком', whole: true };
+const OLD_GOAL = { id: 'g1', instrument: 'guitar', sectionId: 'sec1', action: 'Сыграть целиком',
+  kind: 'practice', dueDate: null, stage: 'start', status: 'active', helperSongIds: [] };
+
+function practice(storage) {
+  const { w, errors, val } = open(storage);
+  const d = w.document;
+  d.getElementById('prOpen').click();
+  const click = label => {
+    const b = [...d.querySelectorAll('#prPanel button')]
+      .find(x => !x.closest('[hidden]') && x.textContent.trim() === label);
+    assert.ok(b, `нет кнопки «${label}»`);
+    b.click();
+  };
+  const on = label => {
+    const b = [...d.querySelectorAll('#prPanel button')].find(x => x.textContent.trim() === label);
+    return !!b && b.classList.contains('on');
+  };
+  return { w, d, errors, val, click, on };
+}
+const settings = (w, id) => {
+  const song = w.eval('prState').songs.find(s => s.id === id);
+  const s = w.mtrSettings(song);
+  return { bpm: s.bpm, mode: s.mode };
+};
+const storedSongs = w => JSON.parse(w.localStorage.getItem(PRKEY)).songs;
+
+test('старые записи без метронома открываются как раньше: 100 и «Без пропаданий»', () => {
+  const raw = prStateRaw([OLD_SONG], [OLD_SECTION], [OLD_GOAL]);
+  const p = practice({ [PRKEY]: raw });
+  assert.equal(p.val('prLoad'), 'ok');
+  assert.equal(p.val('prValid')(p.val('prState')), true);
+  assert.deepEqual(settings(p.w, 's1'), { bpm: 100, mode: 'none' });
+  assert.ok(p.d.getElementById('prPanel').textContent.includes('100 bpm'));
+  assert.ok(p.on('Без пропаданий'));
+  assert.equal(p.d.querySelector('.pr-metro-silence').hidden, true);
+  assert.equal(storedSongs(p.w)[0].metronome, undefined, 'просто открытие ничего не записывает');
+  assert.deepEqual(p.errors, []);
+});
+
+test('кнопки темпа −5/−1/+1/+5 и все режимы сохраняются после закрытия и перезагрузки', () => {
+  const p = practice({ [PRKEY]: prStateRaw([OLD_SONG], [OLD_SECTION], [OLD_GOAL]) });
+  p.click('−5'); assert.equal(settings(p.w, 's1').bpm, 95);
+  p.click('−1'); assert.equal(settings(p.w, 's1').bpm, 94);
+  p.click('+1'); assert.equal(settings(p.w, 's1').bpm, 95);
+  p.click('+5'); assert.equal(settings(p.w, 's1').bpm, 100);
+  for (const [id, label] of [['3-1', '3 такта звучит, 1 молчит'], ['2-2', '2 такта звучит, 2 молчит'],
+    ['1-3', '1 такт звучит, 3 молчит'], ['none', 'Без пропаданий']]) {
+    p.click(label);
+    assert.equal(settings(p.w, 's1').mode, id, label);
+  }
+  p.click('2 такта звучит, 2 молчит');
+  const saved = { bpm: storedSongs(p.w)[0].metronome.bpm, mode: storedSongs(p.w)[0].metronome.mode };
+  assert.deepEqual(saved, { bpm: 100, mode: '2-2' });
+
+  p.click('✕');
+  p.d.getElementById('prOpen').click();
+  assert.ok(p.d.getElementById('prPanel').textContent.includes('100 bpm'));
+  assert.ok(p.on('2 такта звучит, 2 молчит'));
+
+  const raw = p.w.localStorage.getItem(PRKEY);
+  const q = practice({ [PRKEY]: raw });
+  assert.deepEqual(settings(q.w, 's1'), { bpm: 100, mode: '2-2' });
+  assert.ok(q.on('2 такта звучит, 2 молчит'));
+  assert.deepEqual(q.errors, []);
+});
+
+test('метроном появляется в сохранённой песне только после изменения', () => {
+  const p = practice({ [PRKEY]: prStateRaw([OLD_SONG], [OLD_SECTION], [OLD_GOAL]) });
+  assert.equal(storedSongs(p.w)[0].metronome, undefined);
+  p.click('+1');
+  assert.deepEqual({ ...storedSongs(p.w)[0].metronome }, { bpm: 101, mode: 'none' });
+});
+
+test('две песни и разные инструменты хранят темп и режим независимо', () => {
+  const songs = [
+    { id: 's1', title: 'Гитара 1', instrument: 'guitar', archived: false },
+    { id: 's2', title: 'Гитара 2', instrument: 'guitar', archived: false },
+    { id: 's3', title: 'Барабаны', instrument: 'drums', archived: false },
+  ];
+  const sections = songs.map((s, i) => ({ id: 'sec' + i, songId: s.id, label: 'Целиком', whole: true }));
+  const goals = songs.map((s, i) => ({ id: 'g' + i, instrument: s.instrument, sectionId: 'sec' + i,
+    action: 'Сыграть целиком', kind: 'practice', dueDate: null, stage: 'start', status: 'active', helperSongIds: [] }));
+  const p = practice({ [PRKEY]: prStateRaw(songs, sections, goals) });
+  p.w.mtrSet('s1', { bpm: 120 });
+  p.w.mtrSet('s2', { bpm: 60, mode: '2-2' });
+  p.w.mtrSet('s3', { bpm: 180, mode: '1-3' });
+  assert.deepEqual(settings(p.w, 's1'), { bpm: 120, mode: 'none' });
+  assert.deepEqual(settings(p.w, 's2'), { bpm: 60, mode: '2-2' });
+  assert.deepEqual(settings(p.w, 's3'), { bpm: 180, mode: '1-3' });
+  assert.equal(storedSongs(p.w).length, 3);
+  assert.deepEqual({ ...storedSongs(p.w)[2].metronome }, { bpm: 180, mode: '1-3' });
+});
+
+test('Старт/Стоп переключают только флаг и не пишут настройки', () => {
+  const p = practice({ [PRKEY]: prStateRaw([OLD_SONG], [OLD_SECTION], [OLD_GOAL]) });
+  assert.equal(p.d.querySelector('.pr-metro-silence').hidden, true);
+  p.click('Старт');
+  assert.equal(p.d.querySelector('.pr-metro-silence').hidden, false, 'в тишине подпись видна');
+  assert.equal(storedSongs(p.w)[0].metronome, undefined);
+  p.click('Стоп');
+  assert.equal(p.d.querySelector('.pr-metro-silence').hidden, true);
 });
