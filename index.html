@@ -4320,6 +4320,25 @@ function mtrBarSilent(modeId, barIndex) {
   const i = ((Math.trunc(barIndex) % cycle) + cycle) % cycle;
   return i >= m.sound;
 }
+// Тап-темп: среднее по последним (до 5) ударам. Пауза больше 1,5 с начинает счёт заново.
+// Возвращает null, пока ударов меньше двух — темп тогда не меняется.
+const MTR_TAP_GAP = 1500, MTR_TAP_WINDOW = 5;
+function mtrTapBpm(taps) {
+  if (!Array.isArray(taps)) return null;
+  const ts = taps.filter(t => typeof t === 'number' && Number.isFinite(t));
+  if (ts.length < 2) return null;
+  let start = 0;
+  for (let i = ts.length - 1; i > 0; i--) {
+    if (ts[i] - ts[i - 1] > MTR_TAP_GAP) { start = i; break; }
+  }
+  const use = ts.slice(start).slice(-MTR_TAP_WINDOW);
+  if (use.length < 2) return null;
+  const intervals = [];
+  for (let i = 1; i < use.length; i++) intervals.push(use[i] - use[i - 1]);
+  const avg = intervals.reduce((a, b) => a + b, 0) / intervals.length;
+  if (!(avg > 0)) return null;
+  return mtrClampBpm(60000 / avg);
+}
 // Щелчки тактов startBar…startBar+barCount-1; time — секунды от абсолютного такта 0.
 function mtrClickTimes(bpm, modeId, startBar, barCount) {
   const beat = mtrBeatLen(bpm), out = [];
@@ -4360,6 +4379,7 @@ function mtrSet(songId, props) {
 const MTR_LOOKAHEAD = 0.25; // секунды, на сколько вперёд планируем такты
 var mtr = { running: false, songId: null, bpm: MTR_DEFAULT_BPM, mode: 'none',
   bar: 0, nextBarTime: 0, timer: null, startTime: 0 };
+var mtrTaps = []; // отметки времени «Настучать»; сбрасываются паузой и закрытием панели
 
 function mtrStart(songId) {
   mtrStop();
@@ -4425,6 +4445,17 @@ function mtrToggle(songId) {
   if (mtr.running && mtr.songId === songId) mtrStop();
   else mtrStart(songId);
   renderPractice('mtr-' + songId + '-toggle');
+}
+
+// «Настучать»: каждый удар пишет Date.now(); со второго удара темп пересчитывается
+// и сохраняется через mtrSet. Первый удар только копит отметку и темп не трогает.
+function mtrTap(songId) {
+  const now = Date.now(), last = mtrTaps[mtrTaps.length - 1];
+  if (last != null && now - last > MTR_TAP_GAP) mtrTaps.length = 0;
+  mtrTaps.push(now);
+  const bpm = mtrTapBpm(mtrTaps);
+  if (bpm != null) mtrSet(songId, { bpm });
+  else renderPractice('mtr-' + songId + '-tap');
 }
 
 // ── Действия
@@ -4642,6 +4673,8 @@ function prMetroBox(song) {
     b.setAttribute('aria-pressed', String(m.id === s.mode));
     return b;
   })));
+  const tapHint = prEl('span', 'pr-metro-taphint', mtrTaps.length === 1 ? 'Ещё 1 удар' : '');
+  box.append(prRow(prBtn('Настучать', key + '-tap', () => mtrTap(song.id)), tapHint));
   const beats = prEl('div', 'pr-metro-beats');
   for (let i = 0; i < MTR_BEATS_PER_BAR; i++) {
     const d = prEl('div', 'pr-metro-beat');
@@ -4790,6 +4823,7 @@ function openPractice() {
   renderPractice();
 }
 function closePractice() {
+  mtrTaps.length = 0; // закрытие панели сбрасывает накопленные удары «Настучать»
   document.getElementById('prPanel').hidden = true;
   document.body.style.overflow = '';
   document.getElementById('prOpen').focus({ preventScroll: true });

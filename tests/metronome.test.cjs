@@ -369,3 +369,74 @@ test('визуал: в звучащем такте горит текущая д�
   assert.deepEqual(lit(), [], 'стоп гасит подсветку');
   assert.equal(silence().hidden, true);
 });
+
+// ── Ч4: тап-темп «Настучать»
+test('mtrTapBpm: ровные удары дают средний темп', () => {
+  const { w } = open();
+  near(w.mtrTapBpm([0, 500]), 120, 'два удара по 500 мс');
+  near(w.mtrTapBpm([0, 500, 1000, 1500]), 120, 'четыре ровных удара');
+  near(w.mtrTapBpm([0, 250, 500]), 240, 'быстрые удары');
+  near(w.mtrTapBpm([0, 1500]), 40, 'медленный край 40');
+});
+
+test('mtrTapBpm: неровные удары усредняются по последним до 5', () => {
+  const { w } = open();
+  // интервалы 400, 600, 500 -> среднее 500 -> 120
+  near(w.mtrTapBpm([0, 400, 1000, 1500]), 120, 'неровные интервалы');
+  // шесть ударов: берём только последние пять (интервалы 100 по 4) -> 600 -> зажим 240
+  near(w.mtrTapBpm([0, 900, 1000, 1100, 1200, 1300]), 240, 'окно в 5 ударов');
+});
+
+test('mtrTapBpm: пауза больше 1,5 с начинает счёт заново', () => {
+  const { w } = open();
+  near(w.mtrTapBpm([0, 500, 4000, 4500]), 120, 'пауза 3500 мс отбрасывает старые удары');
+  assert.equal(w.mtrTapBpm([0, 500, 4000]), null, 'после паузы один удар — темпа нет');
+  near(w.mtrTapBpm([0, 400, 800, 4200, 4400]), 240, 'считаются только удары после паузы (быстро — зажим 240)');
+});
+
+test('mtrTapBpm: зажим 40–240 и меньше двух ударов — null', () => {
+  const { w } = open();
+  near(w.mtrTapBpm([0, 100]), 240, 'слишком быстро — 240');
+  near(w.mtrTapBpm([0, 1500]), 40, 'слишком медленно — 40');
+  assert.equal(w.mtrTapBpm([0]), null, 'один удар');
+  assert.equal(w.mtrTapBpm([]), null, 'пусто');
+  assert.equal(w.mtrTapBpm(null), null, 'не массив');
+  assert.equal(w.mtrTapBpm([0, 0]), null, 'нулевой интервал не считается');
+});
+
+test('«Настучать»: первый удар не меняет темп, второй считает и сохраняет', () => {
+  const p = practice({ [PRKEY]: prStateRaw([OLD_SONG], [OLD_SECTION], [OLD_GOAL]) });
+  let now = 1000000;
+  p.w.Date.now = () => now;
+  p.click('Настучать');
+  assert.equal(settings(p.w, 's1').bpm, 100, 'первый удар темп не меняет');
+  assert.equal(storedSongs(p.w)[0].metronome, undefined, 'первый удар ничего не пишет');
+  assert.ok(p.d.getElementById('prPanel').textContent.includes('Ещё 1 удар'), 'подсказка после первого удара');
+  now += 500;
+  p.click('Настучать');
+  assert.equal(settings(p.w, 's1').bpm, 120, 'второй удар задаёт темп');
+  assert.deepEqual({ ...storedSongs(p.w)[0].metronome }, { bpm: 120, mode: 'none' });
+  now += 500;
+  p.click('Настучать');
+  assert.equal(settings(p.w, 's1').bpm, 120, 'третий удар уточняет среднее');
+});
+
+test('«Настучать»: длинная пауза и закрытие панели сбрасывают удары', () => {
+  const p = practice({ [PRKEY]: prStateRaw([OLD_SONG], [OLD_SECTION], [OLD_GOAL]) });
+  let now = 2000000;
+  p.w.Date.now = () => now;
+  p.click('Настучать');
+  now += 500; p.click('Настучать');
+  assert.equal(settings(p.w, 's1').bpm, 120);
+  now += 3000; // пауза больше 1,5 с
+  p.click('Настучать');
+  assert.equal(settings(p.w, 's1').bpm, 120, 'после паузы один удар не меняет темп');
+  assert.ok(p.d.getElementById('prPanel').textContent.includes('Ещё 1 удар'));
+  // закрыть и открыть панель — удары забыты, первый удар снова не меняет темп
+  p.click('✕');
+  p.d.getElementById('prOpen').click();
+  now += 400;
+  p.click('Настучать');
+  assert.equal(settings(p.w, 's1').bpm, 120, 'после закрытия накопленные удары сброшены');
+  assert.ok(p.d.getElementById('prPanel').textContent.includes('Ещё 1 удар'));
+});
