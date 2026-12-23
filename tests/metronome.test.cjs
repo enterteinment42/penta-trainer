@@ -10,6 +10,54 @@ const HTML = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
 const LIVE = [];
 afterEach(() => { while (LIVE.length) { try { LIVE.pop().close(); } catch (e) {} } });
 
+// Управляемый AudioContext: currentTime меняем руками, узлы — заглушки без звука.
+function fakeAudio(w) {
+  class Param {
+    constructor() { this.value = 0; }
+    setValueAtTime() { return this; }
+    exponentialRampToValueAtTime() { return this; }
+    linearRampToValueAtTime() { return this; }
+  }
+  class Node {
+    constructor(ctx) { this.ctx = ctx; }
+    connect() { return this; }
+    disconnect() {}
+  }
+  class Osc extends Node {
+    constructor(ctx) { super(ctx); this.type = ''; this.frequency = new Param(); }
+    start() {} stop() {}
+  }
+  class Gain extends Node { constructor(ctx) { super(ctx); this.gain = new Param(); } }
+  class Comp extends Node {
+    constructor(ctx) {
+      super(ctx);
+      this.threshold = new Param(); this.knee = new Param(); this.ratio = new Param();
+      this.attack = new Param(); this.release = new Param();
+    }
+  }
+  class Filter extends Node {
+    constructor(ctx) { super(ctx); this.type = ''; this.frequency = new Param(); this.Q = new Param(); }
+  }
+  class Src extends Node {
+    constructor(ctx) { super(ctx); this.buffer = null; }
+    start() {} stop() {}
+  }
+  return class FakeAudioContext {
+    constructor() {
+      this.currentTime = 0; this.state = 'running'; this.sampleRate = 44100;
+      this.destination = new Node(this);
+      w.__audioCtxs.push(this);
+    }
+    resume() { this.state = 'running'; }
+    createOscillator() { return new Osc(this); }
+    createGain() { return new Gain(this); }
+    createDynamicsCompressor() { return new Comp(this); }
+    createBiquadFilter() { return new Filter(this); }
+    createBuffer(ch, len) { const data = new Float32Array(len); return { getChannelData() { return data; } }; }
+    createBufferSource() { return new Src(this); }
+  };
+}
+
 function open(storage = {}) {
   const errors = [];
   const vc = new VirtualConsole();
@@ -22,6 +70,9 @@ function open(storage = {}) {
       w.Date = class extends D { constructor(...a) { a.length ? super(...a) : super(fixed); } static now() { return fixed; } };
       w.URL.createObjectURL = () => 'blob:test';
       w.URL.revokeObjectURL = () => {};
+      w.__audioCtxs = [];
+      const Ctx = fakeAudio(w);
+      w.AudioContext = Ctx; w.webkitAudioContext = Ctx;
       for (const [k, v] of Object.entries(storage)) w.localStorage.setItem(k, v);
     },
   });
@@ -239,12 +290,82 @@ test('две песни и разные инструменты хранят те
   assert.deepEqual({ ...storedSongs(p.w)[2].metronome }, { bpm: 180, mode: '1-3' });
 });
 
-test('Старт/Стоп переключают только флаг и не пишут настройки', () => {
+test('Старт/Стоп включают движок и не пишут настройки', () => {
   const p = practice({ [PRKEY]: prStateRaw([OLD_SONG], [OLD_SECTION], [OLD_GOAL]) });
-  assert.equal(p.d.querySelector('.pr-metro-silence').hidden, true);
+  assert.equal(p.val('mtr').running, false);
   p.click('Старт');
-  assert.equal(p.d.querySelector('.pr-metro-silence').hidden, false, 'в тишине подпись видна');
+  assert.equal(p.val('mtr').running, true);
+  assert.equal(p.val('mtr').songId, 's1');
+  assert.equal(p.d.querySelector('.pr-metro-silence').hidden, true, 'в звучащем такте подписи нет');
   assert.equal(storedSongs(p.w)[0].metronome, undefined);
+  // перерисовка панели (например, смена темпа) не останавливает метроном
+  p.click('+1');
+  assert.equal(p.val('mtr').running, true);
+  assert.ok([...p.d.querySelectorAll('#prPanel button')].some(b => b.textContent.trim() === 'Стоп'));
   p.click('Стоп');
+  assert.equal(p.val('mtr').running, false);
   assert.equal(p.d.querySelector('.pr-metro-silence').hidden, true);
+});
+
+// ── Ч3: движок на AudioContext, визуал тишины и живой старт/стоп
+const startClick = (p, label) => p.click(label);
+
+test('интеграция: щелчки только в звучащих тактах, шаг ровно 60/bpm на 40, 180 и 240', () => {
+  const p = practice({ [PRKEY]: prStateRaw([OLD_SONG], [OLD_SECTION], [OLD_GOAL]) });
+  const clicks = [];
+  p.w.metroClick = (when, accent) => clicks.push({ when, accent });
+  const ctx = p.w.getCtx();
+  const look = p.val('MTR_LOOKAHEAD');
+  for (const bpm of [40, 180, 240]) {
+    p.w.mtrStop();
+    ctx.currentTime = 0;
+    p.w.mtrSet('s1', { bpm, mode: '2-2' });
+    clicks.length = 0;
+    p.w.mtrStart('s1');
+    const startTime = p.val('mtr').startTime;
+    const beat = 60 / bpm, barLen = beat * 4, total = barLen * 8;
+    for (let t = 0; t <= total; t += 0.02) { ctx.currentTime = t; p.w.mtrSchedule(); }
+    const expected = p.w.mtrClickTimes(bpm, '2-2', 0, 64)
+      .filter(c => startTime + c.bar * barLen < ctx.currentTime + look)
+      .map(c => ({ when: startTime + c.time, accent: c.accent }));
+    assert.ok(expected.length > 0, `${bpm}: щелчки есть`);
+    assert.equal(clicks.length, expected.length, `${bpm}: число щелчков`);
+    clicks.forEach((c, i) => {
+      assert.ok(Math.abs(c.when - expected[i].when) < 1e-9, `${bpm}: время щелчка ${i} (${c.when} ≠ ${expected[i].when})`);
+      assert.equal(c.accent, expected[i].accent, `${bpm}: акцент щелчка ${i}`);
+    });
+    // в молчащих тактах 2–3 и 6–7 нет ни одного щелчка
+    for (const silentBar of [2, 3, 6, 7]) {
+      const from = startTime + silentBar * barLen, to = from + barLen;
+      assert.equal(clicks.filter(c => c.when >= from && c.when < to).length, 0, `${bpm}: тишина в такте ${silentBar}`);
+    }
+    // после стопа новых щелчков нет
+    p.w.mtrStop();
+    const before = clicks.length;
+    for (let t = total; t <= total + barLen * 4; t += 0.02) { ctx.currentTime = t; p.w.mtrSchedule(); }
+    assert.equal(clicks.length, before, `${bpm}: после Стоп планирование прекращается`);
+  }
+});
+
+test('визуал: в звучащем такте горит текущая доля, в тишине — ни одной', () => {
+  const p = practice({ [PRKEY]: prStateRaw([OLD_SONG], [OLD_SECTION], [OLD_GOAL]) });
+  p.w.mtrSet('s1', { bpm: 100, mode: '1-3' });
+  const ctx = p.w.getCtx();
+  startClick(p, 'Старт');
+  const lit = () => [...p.d.querySelectorAll('#prPanel .pr-metro-beat.on')].map(d => d.dataset.beat);
+  const silence = () => p.d.querySelector('.pr-metro-silence');
+  const beat = 0.6, barLen = beat * 4, startTime = p.val('mtr').startTime;
+  ctx.currentTime = startTime + 0.1; p.w.mtrVisual();
+  assert.deepEqual(lit(), ['0'], 'звучащий такт: горит первая доля');
+  assert.equal(silence().hidden, true);
+  ctx.currentTime = startTime + barLen + 0.1; p.w.mtrVisual(); // такт 1 молчит
+  assert.deepEqual(lit(), [], 'в тишине не горит ни одна доля');
+  assert.equal(silence().hidden, false);
+  assert.ok(silence().textContent.includes('Тишина, держи темп'));
+  ctx.currentTime = startTime + barLen * 4 + 0.1; p.w.mtrVisual(); // такт 4 снова звучит
+  assert.equal(lit().length, 1);
+  assert.equal(silence().hidden, true);
+  p.click('Стоп');
+  assert.deepEqual(lit(), [], 'стоп гасит подсветку');
+  assert.equal(silence().hidden, true);
 });

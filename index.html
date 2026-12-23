@@ -494,6 +494,9 @@ document.write('<link rel="manifest" href="' + manifestURL + '">');
   .pr-metro-head { font-size:12px; letter-spacing:.06em; text-transform:uppercase; color:#a19ea8; }
   .pr-metro-tempo { font-size:22px; font-weight:600; margin:2px 0 6px; }
   .pr-metro-silence { margin-top:8px; color:var(--accent); font-weight:600; }
+  .pr-metro-beats { display:flex; gap:8px; margin-top:8px; }
+  .pr-metro-beat { width:22px; height:22px; border-radius:50%; border:1px solid #3a3742; background:#1b1922; transition:background .06s, border-color .06s; }
+  .pr-metro-beat.on { background:var(--accent); border-color:var(--accent); }
   .pr-song-title { font-size:15px; font-weight:600; }
   .pr-song .pr-row, .pr-form .pr-row { margin-top:10px; }
   .pr-form label { display:block; margin:12px 0 4px; color:#a19ea8; font-size:12px; }
@@ -4348,13 +4351,79 @@ function mtrSet(songId, props) {
     mode: mtrMode(props && props.mode != null ? props.mode : cur.mode).id,
   };
   prCommit(st => { prById(st.songs, songId).metronome = next; });
+  // Смена темпа/режима во время игры подхватывается сразу, не останавливая метроном.
+  if (mtr.running && mtr.songId === songId) mtrStart(songId);
 }
-// TODO(night): Ч3 заменит этот флаг настоящим движком на AudioContext.
-let mtrPreview = { running: false, songId: null };
+
+// ── Движок метронома (Ч3): сетка по часам AudioContext, таймер только для просмотра вперёд.
+// Все времена щелчков считаются от mtr.startTime, а не от setTimeout: тишина не сдвигает сетку.
+const MTR_LOOKAHEAD = 0.25; // секунды, на сколько вперёд планируем такты
+var mtr = { running: false, songId: null, bpm: MTR_DEFAULT_BPM, mode: 'none',
+  bar: 0, nextBarTime: 0, timer: null, startTime: 0 };
+
+function mtrStart(songId) {
+  mtrStop();
+  const song = prById(prState.songs, songId);
+  if (!song) return;
+  const s = mtrSettings(song), ctx = getCtx();
+  const startTime = ctx.currentTime + 0.1;
+  mtr = { running: true, songId, bpm: s.bpm, mode: s.mode,
+    bar: 0, nextBarTime: startTime, timer: null, startTime };
+  mtrSchedule();
+  mtr.timer = setInterval(() => { mtrSchedule(); mtrVisual(); }, 50);
+  mtrVisual();
+}
+
+function mtrStop() {
+  if (mtr && mtr.timer != null) clearInterval(mtr.timer);
+  mtr = { running: false, songId: null, bpm: MTR_DEFAULT_BPM, mode: 'none',
+    bar: 0, nextBarTime: 0, timer: null, startTime: 0 };
+  mtrVisual();
+}
+
+// Планирует такты, попадающие в окно просмотра вперёд. Вызывается таймером и тестами.
+function mtrSchedule() {
+  if (!mtr.running) return;
+  const ctx = getCtx(), beat = mtrBeatLen(mtr.bpm), barLen = beat * MTR_BEATS_PER_BAR;
+  while (mtr.nextBarTime < ctx.currentTime + MTR_LOOKAHEAD) {
+    const bar = mtr.bar;
+    if (!mtrBarSilent(mtr.mode, bar)) {
+      for (let b = 0; b < MTR_BEATS_PER_BAR; b++) {
+        metroClick(mtr.startTime + ((bar * MTR_BEATS_PER_BAR) + b) * beat, b === 0);
+      }
+    }
+    mtr.bar = bar + 1;
+    mtr.nextBarTime = mtr.startTime + mtr.bar * barLen;
+  }
+}
+
+// Подсветка долей: в звучащем такте горит только текущая доля, в тишине — ни одной.
+function mtrVisual() {
+  if (!mtr) return;
+  const box = document.querySelector('#prPanel .pr-metro[data-song="' + mtr.songId + '"]');
+  if (!box) return;
+  const silence = box.querySelector('.pr-metro-silence');
+  const dots = [...box.querySelectorAll('.pr-metro-beat')];
+  if (!mtr.running) {
+    dots.forEach(d => d.classList.remove('on'));
+    if (silence) silence.hidden = true;
+    return;
+  }
+  const beatLen = mtrBeatLen(mtr.bpm), elapsed = getCtx().currentTime - mtr.startTime;
+  let bar = 0, beat = -1, silent = false;
+  if (elapsed >= 0) {
+    const idx = Math.floor(elapsed / beatLen);
+    bar = Math.floor(idx / MTR_BEATS_PER_BAR);
+    beat = idx % MTR_BEATS_PER_BAR;
+    silent = mtrBarSilent(mtr.mode, bar);
+  }
+  dots.forEach((d, i) => d.classList.toggle('on', !silent && i === beat));
+  if (silence) silence.hidden = !silent;
+}
+
 function mtrToggle(songId) {
-  mtrPreview = mtrPreview.running && mtrPreview.songId === songId
-    ? { running: false, songId: null }
-    : { running: true, songId };
+  if (mtr.running && mtr.songId === songId) mtrStop();
+  else mtrStart(songId);
   renderPractice('mtr-' + songId + '-toggle');
 }
 
@@ -4559,8 +4628,9 @@ function prFormBox() {
 
 // Блок метронома под заданием: одинаковый для гитары и барабанов.
 function prMetroBox(song) {
-  const s = mtrSettings(song), running = mtrPreview.running && mtrPreview.songId === song.id;
+  const s = mtrSettings(song), running = mtr.running && mtr.songId === song.id;
   const box = prEl('div', 'pr-metro'), key = 'mtr-' + song.id;
+  box.dataset.song = song.id;
   box.append(prEl('div', 'pr-metro-head', 'Метроном'), prEl('div', 'pr-metro-tempo', s.bpm + ' bpm'));
   box.append(prRow(
     prBtn('−5', key + '-m5', () => mtrSet(song.id, { bpm: s.bpm - 5 })),
@@ -4572,8 +4642,15 @@ function prMetroBox(song) {
     b.setAttribute('aria-pressed', String(m.id === s.mode));
     return b;
   })));
+  const beats = prEl('div', 'pr-metro-beats');
+  for (let i = 0; i < MTR_BEATS_PER_BAR; i++) {
+    const d = prEl('div', 'pr-metro-beat');
+    d.dataset.beat = String(i);
+    beats.append(d);
+  }
+  box.append(beats);
   const silence = prEl('div', 'pr-metro-silence', 'Тишина, держи темп');
-  silence.hidden = !running;
+  silence.hidden = true; // видна только в молчащем такте, включает её mtrVisual
   box.append(silence);
   box.append(prRow(prBtn(running ? 'Стоп' : 'Старт', key + '-toggle', () => mtrToggle(song.id), 'pr-main')));
   return box;
@@ -4697,6 +4774,7 @@ function renderPractice(focusKey) {
     }
   }
   panel.replaceChildren(box);
+  mtrVisual(); // перерисовка не сбрасывает подсветку идущего метронома
   if (!panel.hidden) {
     const key = focusKey || active;
     const el = key && [...panel.querySelectorAll('[data-k]')].find(x => x.dataset.k === key);
