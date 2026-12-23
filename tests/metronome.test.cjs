@@ -36,10 +36,10 @@ function fakeAudio(w) {
     }
   }
   class Filter extends Node {
-    constructor(ctx) { super(ctx); this.type = ''; this.frequency = new Param(); this.Q = new Param(); }
+    constructor(ctx) { super(ctx); this.type = ''; this.frequency = new Param(); this.Q = new Param(); this.gain = new Param(); }
   }
   class Src extends Node {
-    constructor(ctx) { super(ctx); this.buffer = null; }
+    constructor(ctx) { super(ctx); this.buffer = null; this.detune = new Param(); this.playbackRate = new Param(); }
     start() {} stop() {}
   }
   return class FakeAudioContext {
@@ -439,4 +439,53 @@ test('«Настучать»: длинная пауза и закрытие па
   p.click('Настучать');
   assert.equal(settings(p.w, 's1').bpm, 120, 'после закрытия накопленные удары сброшены');
   assert.ok(p.d.getElementById('prPanel').textContent.includes('Ещё 1 удар'));
+});
+
+// ── Ч5: метроном и джем не звучат вместе; закрытие и сворачивание гасят метроном
+test('старт метронома останавливает джем, старт джема останавливает метроном', () => {
+  const p = practice({ [PRKEY]: prStateRaw([OLD_SONG], [OLD_SECTION], [OLD_GOAL]) });
+  const player = p.val('player');
+  player.running = true; // джем якобы играет
+  p.click('Старт');
+  assert.equal(player.running, false, 'старт метронома погасил джем');
+  assert.equal(p.val('mtr').running, true, 'метроном запущен');
+
+  // теперь джем стартует поверх работающего метронома
+  p.w.requestAnimationFrame = () => 1;
+  p.w.cancelAnimationFrame = () => {};
+  const prog = p.w.eval('PROGRESSIONS_MINOR[0]');
+  const card = p.d.createElement('div');
+  p.w.startPlayer(prog, 0, card);
+  assert.equal(p.val('mtr').running, false, 'старт джема погасил метроном');
+  assert.equal(player.running, true, 'джем запущен');
+  p.w.stopPlayer();
+});
+
+test('закрытие панели кнопкой ✕ и Escape останавливает метроном', () => {
+  const p = practice({ [PRKEY]: prStateRaw([OLD_SONG], [OLD_SECTION], [OLD_GOAL]) });
+  p.click('Старт');
+  assert.equal(p.val('mtr').running, true);
+  p.click('✕');
+  assert.equal(p.val('mtr').running, false, '✕ остановил метроном');
+
+  p.d.getElementById('prOpen').click();
+  p.click('Старт');
+  assert.equal(p.val('mtr').running, true);
+  p.d.getElementById('prPanel').dispatchEvent(new p.w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  assert.equal(p.val('mtr').running, false, 'Escape остановил метроном');
+});
+
+test('скрытие вкладки (visibilitychange) и pagehide останавливают метроном', () => {
+  const p = practice({ [PRKEY]: prStateRaw([OLD_SONG], [OLD_SECTION], [OLD_GOAL]) });
+  p.click('Старт');
+  assert.equal(p.val('mtr').running, true);
+  Object.defineProperty(p.d, 'hidden', { configurable: true, get: () => true });
+  p.d.dispatchEvent(new p.w.Event('visibilitychange'));
+  assert.equal(p.val('mtr').running, false, 'сворачивание остановило метроном');
+
+  p.d.getElementById('prOpen').click();
+  p.click('Старт');
+  assert.equal(p.val('mtr').running, true);
+  p.w.dispatchEvent(new p.w.Event('pagehide'));
+  assert.equal(p.val('mtr').running, false, 'pagehide остановил метроном');
 });

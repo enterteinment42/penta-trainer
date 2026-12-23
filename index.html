@@ -2659,6 +2659,7 @@ function playerHighlight() {
 }
 
 function startPlayer(prog, ri, cardEl, rhythmIdx) {
+  if (typeof mtrStop === 'function') mtrStop(); // старт джема гасит метроном
   stopPlayer();
   stopAllNotes();
   if (typeof btPause === 'function') btPause(); // джем-луп вместо минусовки
@@ -4382,6 +4383,8 @@ var mtr = { running: false, songId: null, bpm: MTR_DEFAULT_BPM, mode: 'none',
 var mtrTaps = []; // отметки времени «Настучать»; сбрасываются паузой и закрытием панели
 
 function mtrStart(songId) {
+  // Метроном и джем не звучат одновременно: старт метронома гасит джем-плеер.
+  if (player.running) { stopPlayer(); stopAllNotes(); }
   mtrStop();
   const song = prById(prState.songs, songId);
   if (!song) return;
@@ -4823,6 +4826,7 @@ function openPractice() {
   renderPractice();
 }
 function closePractice() {
+  mtrStop(); // закрытие панели останавливает метроном
   mtrTaps.length = 0; // закрытие панели сбрасывает накопленные удары «Настучать»
   document.getElementById('prPanel').hidden = true;
   document.body.style.overflow = '';
@@ -4859,8 +4863,8 @@ const _vs = document.getElementById('volSlider'); if (_vs) _vs.value = masterVol
 syncTabsHeightVar();
 
 // Гасим звук при сворачивании вкладки/приложения
-document.addEventListener('visibilitychange', () => { if (document.hidden) { stopAllNotes(); btPause(); } });
-window.addEventListener('pagehide', stopAllNotes);
+document.addEventListener('visibilitychange', () => { if (document.hidden) { mtrStop(); stopAllNotes(); btPause(); } });
+window.addEventListener('pagehide', () => { mtrStop(); stopAllNotes(); });
 
 // ═══ PWA ══════════════════════════════════════════
 // sw.js лежит рядом в репозитории: network-first (всегда свежая версия с сети),
