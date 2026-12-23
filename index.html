@@ -486,6 +486,8 @@ document.write('<link rel="manifest" href="' + manifestURL + '">');
   .pr-focus { border-color:var(--accent); background:var(--panel); }
   .pr-due, .pr-dim { color:#a19ea8; font-size:12px; }
   .pr-focus .pr-due { color:var(--accent); }
+  .pr-step { margin-top:8px; color:var(--accent); }
+  .pr-focus .pr-row { margin-top:12px; }
   .pr-focus-title { font-size:20px; font-weight:600; margin:4px 0; }
   .pr-song-title { font-size:15px; font-weight:600; }
   .pr-song .pr-row, .pr-form .pr-row { margin-top:10px; }
@@ -4164,7 +4166,7 @@ function render() {
   renderMyJams();
 }
 
-// ═══ ЗАНЯТИЯ: репертуар и цель (план docs/plans/PRACTICE-OS.md, Ч1) ═══
+// ═══ ЗАНЯТИЯ: репертуар и цель (план docs/plans/PRACTICE-OS.md, Ч1–Ч2) ═══
 // Свой ключ localStorage, снимок пишется целиком после осмысленного действия.
 // Панель открывается поверх вкладок и не входит в activeTab. Весь ввод выводится через textContent.
 const PR_KEY = 'penta-trainer-practice';
@@ -4172,6 +4174,9 @@ const PR_VERSION = 1;
 const PR_INSTRUMENTS = ['guitar', 'bass', 'drums']; // бас — в данных, в интерфейсе появится с Ч6
 const PR_UI_INSTRUMENTS = [['guitar', '🎸 Гитара'], ['drums', '🥁 Барабаны']];
 const PR_WHOLE_ACTION = 'Сыграть целиком', PR_PART_ACTION = 'Сыграть фрагмент';
+// шаги работы над фрагментом; stage 'start' из Ч1 — это первый шаг
+const PR_STEPS = [['start', '1. Фрагмент'], ['context', '2. С соседними тактами'], ['run', '3. Прогон']];
+const PR_WHY = { focus: '★ Главная песня', date: 'Ближайшая по сроку', last: 'Последняя добавленная' };
 const PR_DAYS = ['воскресенью', 'понедельнику', 'вторнику', 'среде', 'четвергу', 'пятнице', 'субботе'];
 const PR_MONTHS = ['января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'];
 
@@ -4179,7 +4184,7 @@ let prState = null;     // последний сохранённый снимо�
 let prRaw = null;       // он же строкой: по ней видно, что другая вкладка успела записать своё
 let prLoad = 'ok';      // 'ok' | 'corrupt' | 'newer'
 let prForm = null;      // черновик открытой формы
-let prMsg = null;       // { kind:'fail'|'conflict'|'move', ... }
+let prMsg = null;       // { kind:'fail'|'conflict'|'move'|'done'|'goal', form?, ... }
 let prShowArchive = false;
 
 function prEmpty() {
@@ -4222,14 +4227,16 @@ function savePractice(next) {
     return 'ok';
   } catch(e) { return 'fail'; }
 }
-function prCommit(change, after) {
+// form: true — сохраняется сама форма, сообщение показать в ней. after может вернуть ключ кнопки для фокуса.
+function prCommit(change, after, form) {
   const next = JSON.parse(JSON.stringify(prState));
   change(next);
   const res = savePractice(next);
   prMsg = null;
-  if (res === 'ok') { if (after) after(); }
-  else prMsg = { kind: res, retry: prForm ? null : () => prCommit(change, after) };
-  renderPractice();
+  let focusKey;
+  if (res === 'ok') { if (after) focusKey = after(); }
+  else prMsg = { kind: res, form, retry: form ? null : () => prCommit(change, after) };
+  renderPractice(focusKey);
 }
 
 // ── Даты: календарные YYYY-MM-DD по часам устройства, без деления миллисекунд
@@ -4257,11 +4264,26 @@ function prSectionsOf(st, songId) { return st.sections.filter(s => s.songId === 
 function prGoalOf(st, songId) {
   return st.goals.find(g => g.status === 'active' && g.sectionId && prById(st.sections, g.sectionId).songId === songId);
 }
-function prFocusGoal() {
-  const g = prById(prState.goals, prState.focusByInstrument[prState.selectedInstrument]);
-  if (!g || !g.sectionId) return null;
-  const section = prById(prState.sections, g.sectionId), song = prById(prState.songs, section.songId);
-  return song.archived ? null : { g, section, song };
+// Что сыграть сегодня: главная → ближайший предстоящий срок → последняя добавленная.
+// Чистая функция: today — календарная дата YYYY-MM-DD. Дату и фокус не меняет.
+function prChooseGoal(st, instrument, today) {
+  const list = st.goals.filter(g => g.status === 'active' && g.instrument === instrument && g.sectionId
+    && !prById(st.songs, prById(st.sections, g.sectionId).songId).archived);
+  const focus = prById(list, st.focusByInstrument[instrument]);
+  if (focus) return { goal: focus, why: 'focus' };
+  const next = list.filter(g => g.dueDate && g.dueDate >= today)
+    .reduce((a, b) => (!a || b.dueDate < a.dueDate ? b : a), null);
+  if (next) return { goal: next, why: 'date' };
+  return list.length ? { goal: list[list.length - 1], why: 'last' } : null;
+}
+// Главной сама становится только единственная активная цель; иначе выбирает срок или человек
+function prAutoFocus(st, instrument, goalId) {
+  if (prChooseGoal({ ...st, goals: st.goals.filter(g => g.id !== goalId) }, instrument, prIso(new Date()))) return;
+  st.focusByInstrument[instrument] = goalId;
+}
+function prNewGoal(instrument, sectionId, action, due) {
+  return { id: prId(), instrument, sectionId, action, kind: 'practice', dueDate: due || null,
+    stage: 'start', status: 'active', helperSongIds: [] };
 }
 
 // ── Действия
@@ -4275,34 +4297,65 @@ function prSubmit() {
     prCommit(st => {
       const song = { id: prId(), title, instrument: st.selectedInstrument, archived: false };
       const section = { id: prId(), songId: song.id, label: 'Целиком', whole: true };
-      const goal = { id: prId(), instrument: song.instrument, sectionId: section.id, action: PR_WHOLE_ACTION,
-        kind: 'practice', dueDate: f.due || null, stage: 'start', status: 'active', helperSongIds: [] };
+      const goal = prNewGoal(song.instrument, section.id, PR_WHOLE_ACTION, f.due);
       st.songs.push(song); st.sections.push(section); st.goals.push(goal);
-      if (!st.focusByInstrument[song.instrument]) st.focusByInstrument[song.instrument] = goal.id;
-    }, done);
+      prAutoFocus(st, song.instrument, goal.id);
+    }, done, true);
   } else if (f.type === 'song') {
+    const cur = prGoalOf(prState, f.id);
+    if (f.sectionId && (cur ? cur.id : null) !== f.goalId) { // цель успели завершить или поставить в другой вкладке
+      prMsg = { kind: 'goal', form: true, cur };
+      renderPractice();
+      return;
+    }
     prCommit(st => {
       prById(st.songs, f.id).title = title;
-      const g = prGoalOf(st, f.id);
-      if (!g) return;
-      const whole = prById(st.sections, f.sectionId).whole;
-      g.sectionId = f.sectionId; g.dueDate = f.due || null;
-      g.action = f.action.trim() || (whole ? PR_WHOLE_ACTION : PR_PART_ACTION);
-    }, done);
+      if (!f.sectionId) return;
+      let g = prGoalOf(st, f.id);
+      const inst = prById(st.songs, f.id).instrument, whole = prById(st.sections, f.sectionId).whole;
+      const action = f.action.trim() || (whole ? PR_WHOLE_ACTION : PR_PART_ACTION);
+      if (!g) {
+        g = prNewGoal(inst, f.sectionId, action, f.due);
+        st.goals.push(g);
+        prAutoFocus(st, inst, g.id);
+        return;
+      }
+      if (g.sectionId !== f.sectionId) g.stage = 'start';
+      g.sectionId = f.sectionId; g.dueDate = f.due || null; g.action = action;
+    }, done, true);
   } else if (f.id) {
-    prCommit(st => { prById(st.sections, f.id).label = title; }, done);
+    prCommit(st => { prById(st.sections, f.id).label = title; }, done, true);
   } else {
     const id = prId();
     prCommit(st => { st.sections.push({ id, songId: f.songId, label: title }); },
-      () => { done(); prMsg = { kind: 'move', sectionId: id, songId: f.songId, label: title }; });
+      () => { done(); if (prGoalOf(prState, f.songId)) prMsg = { kind: 'move', sectionId: id, songId: f.songId, label: title }; }, true);
   }
 }
 function prMoveGoal(songId, sectionId) {
   prCommit(st => {
     const g = prGoalOf(st, songId);
     if (!g) return;
-    g.sectionId = sectionId;
+    g.sectionId = sectionId; g.stage = 'start';
     if (g.action === PR_WHOLE_ACTION) g.action = PR_PART_ACTION;
+  });
+}
+function prGoalSet(id, props) {
+  prCommit(st => { Object.assign(prById(st.goals, id), props); },
+    () => { if (props.dueDate && prForm && prForm.goalId === id) prForm.due = props.dueDate; }); // иначе форма вернёт старую дату
+}
+function prFinish(g) {
+  const inst = g.instrument, wasFocus = prState.focusByInstrument[inst] === g.id;
+  prCommit(st => {
+    Object.assign(prById(st.goals, g.id), { status: 'done', doneDate: prIso(new Date()) });
+    if (wasFocus) st.focusByInstrument[inst] = null;
+  }, () => {
+    if (prForm && prForm.goalId === g.id) prForm = null;
+    prMsg = { kind: 'done', undo: () => prCommit(st => {
+    const x = prById(st.goals, g.id);
+    x.status = 'active'; delete x.doneDate;
+    if (wasFocus) st.focusByInstrument[inst] = g.id;
+    }) };
+    return 'undo';
   });
 }
 function prArchive(songId, archived) {
@@ -4311,8 +4364,8 @@ function prArchive(songId, archived) {
     song.archived = archived;
     if (!g) return;
     if (archived && focus[song.instrument] === g.id) focus[song.instrument] = null;
-    if (!archived && !focus[song.instrument]) focus[song.instrument] = g.id;
-  });
+    if (!archived) prAutoFocus(st, song.instrument, g.id);
+  }, () => { if (archived && prForm && (prForm.id === songId || prForm.songId === songId)) prForm = null; });
 }
 function prDownloadRaw() {
   const url = URL.createObjectURL(new Blob([prRaw], { type: 'application/json' }));
@@ -4352,6 +4405,16 @@ function prMessageBox() {
     box.append(prEl('div', '', 'Фрагмент «' + m.label + '» добавлен. Перевести на него текущую цель?'),
       prRow(prBtn('Да, перевести', 'move-yes', () => prMoveGoal(m.songId, m.sectionId), 'pr-main'),
         prBtn('Оставить как есть', 'move-no', () => { prMsg = null; renderPractice(); })));
+  } else if (m.kind === 'done') {
+    box.style.borderColor = 'var(--accent)';
+    box.append(prEl('div', '', 'Отмечено: получилось. Песня осталась в списке.'),
+      prRow(prBtn('Отменить', 'undo', m.undo)));
+  } else if (m.kind === 'goal') {
+    box.append(prEl('div', '', m.cur ? 'Не сохранено: у песни уже есть другая цель — «' + m.cur.action + '».'
+      : 'Не сохранено: эту цель уже завершили в другой вкладке. Текст на месте.'),
+      prRow(prBtn(m.cur ? 'Заменить моей' : 'Сохранить как новую цель', 'goal-ok', () => {
+        prForm.goalId = m.cur ? m.cur.id : null; prMsg = null; prSubmit();
+      }, 'pr-main')));
   } else if (m.kind === 'conflict') {
     box.append(prEl('div', '', 'Не сохранено: занятия изменились в другой вкладке.' + (prForm ? ' Введённый текст останется.' : '')),
       prRow(prBtn('Загрузить свежие данные', 'reload', () => {
@@ -4362,7 +4425,7 @@ function prMessageBox() {
         renderPractice();
       }, 'pr-main')));
   } else {
-    box.append(prEl('div', '', 'Не сохранено: браузер не дал записать данные.' + (prForm ? ' Текст на месте, попробуй ещё раз.' : '')));
+    box.append(prEl('div', '', 'Не сохранено: браузер не дал записать данные.' + (m.form ? ' Текст на месте, попробуй ещё раз.' : '')));
     if (m.retry) box.append(prRow(prBtn('Повторить', 'retry', m.retry, 'pr-main')));
   }
   return box;
@@ -4415,11 +4478,39 @@ function prFormBox() {
       mark();
     }
   }
-  if (prMsg) box.append(prMessageBox());
+  if (prMsg && prMsg.form) box.append(prMessageBox());
   const save = prBtn('Сохранить', 'f-save', null, 'pr-main');
   save.type = 'submit';
   box.append(prRow(save, prBtn('Отмена', 'f-cancel', () => { prForm = null; prMsg = null; renderPractice(); })));
   return box;
+}
+
+// Карточка «что сыграть сегодня»
+function prTodayBox({ goal: g, why }) {
+  const section = prById(prState.sections, g.sectionId), song = prById(prState.songs, section.songId);
+  const today = prIso(new Date()), card = prEl('div', 'pr-focus');
+  card.append(prEl('div', 'pr-due', prDueLabel(g.dueDate) + ' · ' + PR_WHY[why]), prEl('div', 'pr-focus-title', song.title));
+  if (!section.whole) card.append(prEl('div', '', section.label));
+  card.append(prEl('div', '', g.action));
+  if (!section.whole) {
+    const step = PR_STEPS.some(s => s[0] === g.stage) ? g.stage : 'start';
+    if (step === 'context') card.append(prEl('div', 'pr-step', 'Сейчас: сыграй «' + section.label + '» вместе с тактами до и после.'));
+    if (step === 'run') card.append(prEl('div', 'pr-step', 'Сейчас: сыграй песню целиком без остановок, даже если ошибся.'));
+    card.append(prRow(...PR_STEPS.map(([id, label]) => {
+      const b = prBtn(label, 'step-' + id, () => { if (id !== step) prGoalSet(g.id, { stage: id }); }, id === step ? 'on' : '');
+      b.setAttribute('aria-pressed', String(id === step));
+      return b;
+    })));
+  }
+  if (g.dueDate && g.dueDate < today && g.keptDue !== g.dueDate) {
+    const names = { 'К понедельнику': 'на понедельник', 'Сегодня': 'на сегодня', 'Через неделю': 'через неделю' };
+    card.append(prRow(...prDateChips().map(([label, iso], i) => {
+      const [name, date] = label.split(' · ');
+      return prBtn('Перенести ' + names[name] + ' · ' + date, 'due-' + i, () => prGoalSet(g.id, { dueDate: iso }));
+    }), prBtn('Оставить', 'due-keep', () => prGoalSet(g.id, { keptDue: g.dueDate }))));
+  }
+  card.append(prRow(prBtn('Получилось', 'finish-' + g.id, () => prFinish(g), 'pr-main')));
+  return card;
 }
 
 function prSongBox(song) {
@@ -4430,6 +4521,8 @@ function prSongBox(song) {
     const s = prById(prState.sections, g.sectionId);
     box.append(prEl('div', 'pr-dim', [isFocus ? '★ Главная' : null, s.whole ? null : s.label, g.action, prDueLabel(g.dueDate)].filter(Boolean).join(' · ')));
   }
+  const last = g ? null : prState.goals.filter(x => x.status === 'done' && x.sectionId && prById(prState.sections, x.sectionId).songId === song.id).pop();
+  if (last) box.append(prEl('div', 'pr-dim', '✓ Получилось · ' + last.action));
   const row = prRow();
   prSectionsOf(prState, song.id).filter(s => !s.whole).forEach(s => {
     const b = prBtn(s.label + ' ✎', 'sec-' + s.id, () => prOpenForm({ type: 'section', id: s.id, songId: song.id, title: s.label }));
@@ -4438,10 +4531,14 @@ function prSongBox(song) {
   });
   row.append(prBtn('+ Фрагмент', 'addsec-' + song.id, () => prOpenForm({ type: 'section', songId: song.id, title: '' })));
   if (g && !isFocus) row.append(prBtn('Сделать главной', 'focus-' + song.id, () => prCommit(st => { st.focusByInstrument[song.instrument] = g.id; })));
+  if (!g) row.append(prBtn('Новая цель', 'goal-' + song.id, () => {
+    const s = (last && prById(prState.sections, last.sectionId)) || prSectionsOf(prState, song.id)[0];
+    prOpenForm({ type: 'song', goalId: null, id: song.id, title: song.title, sectionId: s.id, action: s.whole ? PR_WHOLE_ACTION : PR_PART_ACTION, due: '' });
+  }, 'pr-main'));
   row.append(
-    prBtn('Изменить', 'edit-' + song.id, () => prOpenForm({ type: 'song', id: song.id, title: song.title,
+    prBtn('Изменить', 'edit-' + song.id, () => prOpenForm({ type: 'song', id: song.id, goalId: g ? g.id : null, title: song.title,
       sectionId: g ? g.sectionId : null, action: g ? g.action : '', due: g ? g.dueDate || '' : '' })),
-    prBtn('В архив', 'arch-' + song.id, () => { prForm = null; prArchive(song.id, true); }));
+    prBtn('В архив', 'arch-' + song.id, () => prArchive(song.id, true)));
   box.append(row);
   if (prForm && (prForm.type === 'song' ? prForm.id : prForm.songId) === song.id) box.append(prFormBox());
   return box;
@@ -4474,23 +4571,18 @@ function renderPractice(focusKey) {
     box.append(prRow(...PR_UI_INSTRUMENTS.map(([id, label]) => {
       const b = prBtn(label, 'inst-' + id, () => {
         if (id === inst) return;
-        if (prForm && (prForm.id || prForm.type === 'section')) prForm = null; // правка чужой песни; новую песню оставляем
-        prCommit(st => { st.selectedInstrument = id; });
+        prCommit(st => { st.selectedInstrument = id; },
+          () => { if (prForm && (prForm.id || prForm.type === 'section')) prForm = null; }); // правка чужой песни; новую песню оставляем
       }, id === inst ? 'on' : '');
       b.setAttribute('aria-pressed', String(id === inst));
       return b;
     })));
-    if (prMsg && !prForm) box.append(prMessageBox());
+    if (prMsg && !(prMsg.form && prForm)) box.append(prMessageBox());
 
-    const f = prFocusGoal();
-    if (f) {
-      const card = prEl('div', 'pr-focus');
-      card.append(prEl('div', 'pr-due', prDueLabel(f.g.dueDate)), prEl('div', 'pr-focus-title', f.song.title));
-      if (!f.section.whole) card.append(prEl('div', '', f.section.label));
-      card.append(prEl('div', '', f.g.action));
-      box.append(card);
-    } else {
-      const hint = prEl('p', 'pr-dim', live.length ? 'Выбери главную песню: кнопка «Сделать главной».' : 'Добавь песню, которую договорились выучить. Хватит одного названия.');
+    const choice = prChooseGoal(prState, inst, prIso(new Date()));
+    if (choice) box.append(prTodayBox(choice));
+    else {
+      const hint = prEl('p', 'pr-dim', live.length ? 'Все цели выполнены. Поставь новую или просто поиграй.' : 'Добавь песню, которую договорились выучить. Хватит одного названия.');
       hint.style.margin = '14px 0';
       box.append(hint);
     }
@@ -4531,6 +4623,8 @@ function closePractice() {
 }
 document.getElementById('prPanel').addEventListener('keydown', e => {
   if (e.key === 'Escape') { e.preventDefault(); closePractice(); return; }
+  // удержание Enter/пробела не должно нажимать кнопки, появившиеся после перерисовки
+  if (e.repeat && (e.key === 'Enter' || e.key === ' ') && e.target.tagName === 'BUTTON') { e.preventDefault(); return; }
   if (e.key !== 'Tab') return;
   const items = [...e.currentTarget.querySelectorAll('button, input, select')];
   const first = items[0], last = items[items.length - 1], cur = document.activeElement;
