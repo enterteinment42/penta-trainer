@@ -1,0 +1,11 @@
+{
+  "name": "penta-trainer-tests",
+  "private": true,
+  "description": "Тесты лежат отдельно, чтобы package.json не влиял на публикацию сайта",
+  "scripts": {
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "jsdom": "^31.3.0"
+  }
+}

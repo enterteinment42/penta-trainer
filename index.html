@@ -461,13 +461,51 @@ document.write('<link rel="manifest" href="' + manifestURL + '">');
   .mini-mute { width:12px; flex-shrink:0; text-align:center; font-size:10px; color:var(--muted); z-index:3; }
   .mini-fret-lbl { display:flex; margin-left:30px; }
   .mini-fnum { width:28px; text-align:center; font-size:8px; color:var(--muted); }
+
+  /* ── ЗАНЯТИЯ ── */
+  .pr-open {
+    margin-left:auto; align-self:center; flex-shrink:0; min-height:44px; padding:0 14px; cursor:pointer;
+    background:var(--panel); border:1px solid var(--accent); border-radius:8px; color:var(--accent);
+    font-family:'JetBrains Mono',monospace; font-size:12px; font-weight:600;
+  }
+  @media (max-width:480px) { header .sub { display:none; } } /* иначе кнопка «Занятия» не помещается */
+  .pr-panel { position:fixed; inset:0; z-index:1000; background:var(--bg); overflow-y:auto; overscroll-behavior:contain; }
+  .pr-panel[hidden] { display:none; }
+  .pr-in { max-width:640px; margin:0 auto; padding:16px 16px 48px; font-size:13px; line-height:1.5; }
+  .pr-row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+  .pr-head { justify-content:space-between; margin-bottom:12px; }
+  .pr-head h2 { font-family:'Bebas Neue',sans-serif; font-size:30px; letter-spacing:3px; color:var(--accent); font-weight:400; }
+  .pr-panel button {
+    min-height:44px; padding:8px 14px; cursor:pointer; background:var(--panel); color:var(--text);
+    border:1px solid #3a3844; border-radius:8px; font-family:inherit; font-size:12px; text-align:left;
+  }
+  .pr-panel button.on { border-color:var(--accent); color:var(--accent); }
+  .pr-panel button.pr-main { background:var(--accent); border-color:var(--accent); color:#0d0d0f; font-weight:600; }
+  .pr-panel button:focus-visible, .pr-open:focus-visible, .pr-panel input:focus-visible, .pr-panel select:focus-visible { outline:2px solid #2ee6c8; outline-offset:2px; }
+  .pr-focus, .pr-song, .pr-form, .pr-msg { border:1px solid #2a2830; border-radius:10px; padding:14px; margin:12px 0; overflow-wrap:anywhere; }
+  .pr-focus { border-color:var(--accent); background:var(--panel); }
+  .pr-due, .pr-dim { color:#a19ea8; font-size:12px; }
+  .pr-focus .pr-due { color:var(--accent); }
+  .pr-focus-title { font-size:20px; font-weight:600; margin:4px 0; }
+  .pr-song-title { font-size:15px; font-weight:600; }
+  .pr-song .pr-row, .pr-form .pr-row { margin-top:10px; }
+  .pr-form label { display:block; margin:12px 0 4px; color:#a19ea8; font-size:12px; }
+  .pr-form label:first-child { margin-top:0; }
+  .pr-form input, .pr-form select {
+    width:100%; min-height:44px; padding:8px 10px; background:var(--bg); color:var(--text);
+    border:1px solid #3a3844; border-radius:8px; font-family:inherit; font-size:16px; color-scheme:dark;
+  }
+  .pr-msg { border-color:var(--root-color); }
+  .pr-err { color:#ff8fa3; margin-top:8px; }
 </style>
 </head>
 <body>
 <header>
   <h1>PENTATONIC</h1>
   <div class="sub">Guitar Trainer // Minor</div>
+  <button class="pr-open" id="prOpen" type="button" onclick="openPractice()">Занятия</button>
 </header>
+<div class="pr-panel" id="prPanel" role="dialog" aria-modal="true" aria-labelledby="prTitle" tabindex="-1" hidden></div>
 <div class="tabs">
   <button class="tab-btn active" onclick="switchTab('penta')">🎸 Пентатоника</button>
   <button class="tab-btn" onclick="switchTab('chords')">🎵 Аккорды</button>
@@ -4125,6 +4163,380 @@ function render() {
   renderProgressions();
   renderMyJams();
 }
+
+// ═══ ЗАНЯТИЯ: репертуар и цель (план docs/plans/PRACTICE-OS.md, Ч1) ═══
+// Свой ключ localStorage, снимок пишется целиком после осмысленного действия.
+// Панель открывается поверх вкладок и не входит в activeTab. Весь ввод выводится через textContent.
+const PR_KEY = 'penta-trainer-practice';
+const PR_VERSION = 1;
+const PR_INSTRUMENTS = ['guitar', 'bass', 'drums']; // бас — в данных, в интерфейсе появится с Ч6
+const PR_UI_INSTRUMENTS = [['guitar', '🎸 Гитара'], ['drums', '🥁 Барабаны']];
+const PR_WHOLE_ACTION = 'Сыграть целиком', PR_PART_ACTION = 'Сыграть фрагмент';
+const PR_DAYS = ['воскресенью', 'понедельнику', 'вторнику', 'среде', 'четвергу', 'пятнице', 'субботе'];
+const PR_MONTHS = ['января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'];
+
+let prState = null;     // последний сохранённый снимок
+let prRaw = null;       // он же строкой: по ней видно, что другая вкладка успела записать своё
+let prLoad = 'ok';      // 'ok' | 'corrupt' | 'newer'
+let prForm = null;      // черновик открытой формы
+let prMsg = null;       // { kind:'fail'|'conflict'|'move', ... }
+let prShowArchive = false;
+
+function prEmpty() {
+  return { version: PR_VERSION, revision: 0, selectedInstrument: 'guitar',
+    focusByInstrument: { guitar: null, bass: null, drums: null }, songs: [], sections: [], goals: [], questions: [] };
+}
+function prId() {
+  return typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID()
+    : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+}
+function prValid(st) {
+  const lists = ['songs', 'sections', 'goals', 'questions'];
+  if (!lists.every(k => Array.isArray(st[k]) && st[k].every(x => x && typeof x.id === 'string'))) return false;
+  if (!st.focusByInstrument || typeof st.focusByInstrument !== 'object') return false;
+  if (!PR_INSTRUMENTS.includes(st.selectedInstrument)) return false;
+  const songs = new Set(st.songs.map(x => x.id)), sections = new Set(st.sections.map(x => x.id));
+  return st.songs.every(s => typeof s.title === 'string' && PR_INSTRUMENTS.includes(s.instrument))
+    && st.sections.every(s => typeof s.label === 'string' && songs.has(s.songId))
+    && st.goals.every(g => typeof g.action === 'string' && (g.sectionId ? sections.has(g.sectionId) : !!g.skillId)
+      && (g.dueDate == null || /^\d{4}-\d{2}-\d{2}$/.test(g.dueDate)));
+}
+function loadPractice() {
+  prState = prEmpty(); prLoad = 'ok';
+  try { prRaw = localStorage.getItem(PR_KEY); } catch(e) { prRaw = null; }
+  if (prRaw === null) return;
+  let st = null;
+  try { st = JSON.parse(prRaw); } catch(e) {}
+  if (st && st.version > PR_VERSION) prLoad = 'newer';
+  else if (!st || st.version !== PR_VERSION || !prValid(st)) prLoad = 'corrupt';
+  else prState = st;
+}
+// 'ok' | 'fail' | 'conflict'. prState меняется только после удачной записи.
+function savePractice(next) {
+  try {
+    if (localStorage.getItem(PR_KEY) !== prRaw) return 'conflict';
+    next.revision = (prState.revision || 0) + 1;
+    const raw = JSON.stringify(next);
+    localStorage.setItem(PR_KEY, raw);
+    prState = next; prRaw = raw;
+    return 'ok';
+  } catch(e) { return 'fail'; }
+}
+function prCommit(change, after) {
+  const next = JSON.parse(JSON.stringify(prState));
+  change(next);
+  const res = savePractice(next);
+  prMsg = null;
+  if (res === 'ok') { if (after) after(); }
+  else prMsg = { kind: res, retry: prForm ? null : () => prCommit(change, after) };
+  renderPractice();
+}
+
+// ── Даты: календарные YYYY-MM-DD по часам устройства, без деления миллисекунд
+function prIso(d) { return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }
+function prPlusDays(n) { const d = new Date(); return new Date(d.getFullYear(), d.getMonth(), d.getDate() + n); }
+function prShort(iso) { return iso.slice(8) + '.' + iso.slice(5, 7); }
+function prDateChips() {
+  const wd = new Date().getDay();
+  const chip = (label, n) => { const iso = prIso(prPlusDays(n)); return [label + ' · ' + prShort(iso), iso]; };
+  return wd === 1 ? [chip('Сегодня', 0), chip('Через неделю', 7)] : [chip('К понедельнику', (8 - wd) % 7)];
+}
+function prDueLabel(iso) {
+  if (!iso) return 'Без срока';
+  const today = prIso(new Date());
+  if (iso === today) return 'Сегодня';
+  const [y, m, day] = iso.split('-').map(Number);
+  const s = PR_DAYS[new Date(y, m - 1, day).getDay()] + ', ' + day + ' ' + PR_MONTHS[m - 1]
+    + (iso.slice(0, 4) !== today.slice(0, 4) ? ' ' + y : '');
+  return (iso < today ? 'Было к ' : 'К ') + s;
+}
+
+// ── Выборки
+function prById(list, id) { return list.find(x => x.id === id); }
+function prSectionsOf(st, songId) { return st.sections.filter(s => s.songId === songId); }
+function prGoalOf(st, songId) {
+  return st.goals.find(g => g.status === 'active' && g.sectionId && prById(st.sections, g.sectionId).songId === songId);
+}
+function prFocusGoal() {
+  const g = prById(prState.goals, prState.focusByInstrument[prState.selectedInstrument]);
+  if (!g || !g.sectionId) return null;
+  const section = prById(prState.sections, g.sectionId), song = prById(prState.songs, section.songId);
+  return song.archived ? null : { g, section, song };
+}
+
+// ── Действия
+function prOpenForm(form) { prForm = form; prMsg = null; renderPractice('f-title'); }
+function prSubmit() {
+  const f = prForm, title = f.title.trim();
+  if (!title) { f.error = 'Напиши название'; renderPractice('f-title'); return; }
+  f.error = '';
+  const done = () => { prForm = null; };
+  if (f.type === 'song' && !f.id) {
+    prCommit(st => {
+      const song = { id: prId(), title, instrument: st.selectedInstrument, archived: false };
+      const section = { id: prId(), songId: song.id, label: 'Целиком', whole: true };
+      const goal = { id: prId(), instrument: song.instrument, sectionId: section.id, action: PR_WHOLE_ACTION,
+        kind: 'practice', dueDate: f.due || null, stage: 'start', status: 'active', helperSongIds: [] };
+      st.songs.push(song); st.sections.push(section); st.goals.push(goal);
+      if (!st.focusByInstrument[song.instrument]) st.focusByInstrument[song.instrument] = goal.id;
+    }, done);
+  } else if (f.type === 'song') {
+    prCommit(st => {
+      prById(st.songs, f.id).title = title;
+      const g = prGoalOf(st, f.id);
+      if (!g) return;
+      const whole = prById(st.sections, f.sectionId).whole;
+      g.sectionId = f.sectionId; g.dueDate = f.due || null;
+      g.action = f.action.trim() || (whole ? PR_WHOLE_ACTION : PR_PART_ACTION);
+    }, done);
+  } else if (f.id) {
+    prCommit(st => { prById(st.sections, f.id).label = title; }, done);
+  } else {
+    const id = prId();
+    prCommit(st => { st.sections.push({ id, songId: f.songId, label: title }); },
+      () => { done(); prMsg = { kind: 'move', sectionId: id, songId: f.songId, label: title }; });
+  }
+}
+function prMoveGoal(songId, sectionId) {
+  prCommit(st => {
+    const g = prGoalOf(st, songId);
+    if (!g) return;
+    g.sectionId = sectionId;
+    if (g.action === PR_WHOLE_ACTION) g.action = PR_PART_ACTION;
+  });
+}
+function prArchive(songId, archived) {
+  prCommit(st => {
+    const song = prById(st.songs, songId), g = prGoalOf(st, songId), focus = st.focusByInstrument;
+    song.archived = archived;
+    if (!g) return;
+    if (archived && focus[song.instrument] === g.id) focus[song.instrument] = null;
+    if (!archived && !focus[song.instrument]) focus[song.instrument] = g.id;
+  });
+}
+function prDownloadRaw() {
+  const url = URL.createObjectURL(new Blob([prRaw], { type: 'application/json' }));
+  const a = document.createElement('a');
+  a.href = url; a.download = 'penta-trainer-practice.json'; a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+function prStartOver() {
+  try {
+    localStorage.setItem(PR_KEY + '-backup', prRaw);
+    localStorage.removeItem(PR_KEY);
+    loadPractice(); prMsg = null;
+  } catch(e) { prMsg = { kind: 'fail' }; }
+  renderPractice();
+}
+
+// ── Отрисовка
+function prEl(tag, cls, text) {
+  const el = document.createElement(tag);
+  if (cls) el.className = cls;
+  if (text != null) el.textContent = text;
+  return el;
+}
+// key — чтобы после перерисовки вернуть клавиатурный фокус на ту же кнопку
+function prBtn(text, key, onclick, cls) {
+  const b = prEl('button', cls, text);
+  b.type = 'button'; b.dataset.k = key; b.onclick = onclick;
+  return b;
+}
+function prRow(...items) { const r = prEl('div', 'pr-row'); r.append(...items); return r; }
+
+function prMessageBox() {
+  const m = prMsg, box = prEl('div', 'pr-msg');
+  box.setAttribute('role', 'alert');
+  if (m.kind === 'move') {
+    box.style.borderColor = 'var(--accent)';
+    box.append(prEl('div', '', 'Фрагмент «' + m.label + '» добавлен. Перевести на него текущую цель?'),
+      prRow(prBtn('Да, перевести', 'move-yes', () => prMoveGoal(m.songId, m.sectionId), 'pr-main'),
+        prBtn('Оставить как есть', 'move-no', () => { prMsg = null; renderPractice(); })));
+  } else if (m.kind === 'conflict') {
+    box.append(prEl('div', '', 'Не сохранено: занятия изменились в другой вкладке.' + (prForm ? ' Введённый текст останется.' : '')),
+      prRow(prBtn('Загрузить свежие данные', 'reload', () => {
+        loadPractice(); prMsg = null;
+        const f = prForm; // форма могла ссылаться на то, чего в свежих данных уже нет
+        if (f && ((f.type === 'song' && f.id && !prById(prState.songs, f.id)) || (f.type === 'section' && !prById(prState.songs, f.songId))
+          || (f.type === 'section' && f.id && !prById(prState.sections, f.id)) || (f.sectionId && !prById(prState.sections, f.sectionId)))) prForm = null;
+        renderPractice();
+      }, 'pr-main')));
+  } else {
+    box.append(prEl('div', '', 'Не сохранено: браузер не дал записать данные.' + (prForm ? ' Текст на месте, попробуй ещё раз.' : '')));
+    if (m.retry) box.append(prRow(prBtn('Повторить', 'retry', m.retry, 'pr-main')));
+  }
+  return box;
+}
+
+function prFormBox() {
+  const f = prForm, box = prEl('form', 'pr-form');
+  box.noValidate = true;
+  box.onsubmit = e => { e.preventDefault(); prSubmit(); };
+  const field = (label, prop, el) => {
+    const l = prEl('label', '', label);
+    el.id = l.htmlFor = 'prf-' + prop; el.dataset.k = 'f-' + prop;
+    el.value = f[prop] || '';
+    el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'input', () => { f[prop] = el.value; });
+    box.append(l, el);
+    return el;
+  };
+  const input = (max) => { const i = prEl('input'); i.type = 'text'; i.maxLength = max; i.autocomplete = 'off'; return i; };
+  const title = field(f.type === 'song' ? 'Название песни' : 'Название фрагмента', 'title', input(120));
+  title.placeholder = f.type === 'song' ? 'Jingle Bells' : 'Припев';
+  if (f.error) {
+    const err = prEl('div', 'pr-err', f.error);
+    err.id = 'prf-err'; err.setAttribute('role', 'alert');
+    title.setAttribute('aria-invalid', 'true'); title.setAttribute('aria-describedby', 'prf-err');
+    box.append(err);
+  }
+  if (f.type === 'song') {
+    if (f.sectionId) {
+      const sel = prEl('select');
+      prSectionsOf(prState, f.id).forEach(s => { const o = prEl('option', '', s.label); o.value = s.id; sel.append(o); });
+      field('Над чем работаем', 'sectionId', sel).addEventListener('change', () => {
+        // готовую фразу меняем вместе с фрагментом, свою не трогаем
+        if ([PR_WHOLE_ACTION, PR_PART_ACTION].includes(f.action))
+          f.action = prById(prState.sections, f.sectionId).whole ? PR_WHOLE_ACTION : PR_PART_ACTION;
+        renderPractice();
+      });
+      field('Что сделать', 'action', input(200));
+    }
+    if (!f.id || f.sectionId) {
+      const date = prEl('input'); date.type = 'date';
+      const chips = [...prDateChips(), ['Без даты', '']].map(([label, iso], i) => {
+        const b = prBtn(label, 'chip-' + i, () => { f.due = date.value = iso; mark(); });
+        b.dataset.iso = iso;
+        return b;
+      });
+      // без перерисовки формы: иначе набор даты с клавиатуры обрывается после первой цифры года
+      const mark = () => chips.forEach(b => b.classList.toggle('on', b.dataset.iso === (f.due || '')));
+      field('Дата (по желанию)', 'due', date).addEventListener('input', mark);
+      box.append(prRow(...chips));
+      mark();
+    }
+  }
+  if (prMsg) box.append(prMessageBox());
+  const save = prBtn('Сохранить', 'f-save', null, 'pr-main');
+  save.type = 'submit';
+  box.append(prRow(save, prBtn('Отмена', 'f-cancel', () => { prForm = null; prMsg = null; renderPractice(); })));
+  return box;
+}
+
+function prSongBox(song) {
+  const box = prEl('div', 'pr-song'), g = prGoalOf(prState, song.id);
+  const isFocus = g && prState.focusByInstrument[song.instrument] === g.id;
+  box.append(prEl('div', 'pr-song-title', song.title));
+  if (g) {
+    const s = prById(prState.sections, g.sectionId);
+    box.append(prEl('div', 'pr-dim', [isFocus ? '★ Главная' : null, s.whole ? null : s.label, g.action, prDueLabel(g.dueDate)].filter(Boolean).join(' · ')));
+  }
+  const row = prRow();
+  prSectionsOf(prState, song.id).filter(s => !s.whole).forEach(s => {
+    const b = prBtn(s.label + ' ✎', 'sec-' + s.id, () => prOpenForm({ type: 'section', id: s.id, songId: song.id, title: s.label }));
+    b.setAttribute('aria-label', 'Переименовать фрагмент ' + s.label);
+    row.append(b);
+  });
+  row.append(prBtn('+ Фрагмент', 'addsec-' + song.id, () => prOpenForm({ type: 'section', songId: song.id, title: '' })));
+  if (g && !isFocus) row.append(prBtn('Сделать главной', 'focus-' + song.id, () => prCommit(st => { st.focusByInstrument[song.instrument] = g.id; })));
+  row.append(
+    prBtn('Изменить', 'edit-' + song.id, () => prOpenForm({ type: 'song', id: song.id, title: song.title,
+      sectionId: g ? g.sectionId : null, action: g ? g.action : '', due: g ? g.dueDate || '' : '' })),
+    prBtn('В архив', 'arch-' + song.id, () => { prForm = null; prArchive(song.id, true); }));
+  box.append(row);
+  if (prForm && (prForm.type === 'song' ? prForm.id : prForm.songId) === song.id) box.append(prFormBox());
+  return box;
+}
+
+function renderPractice(focusKey) {
+  const panel = document.getElementById('prPanel');
+  const active = panel.contains(document.activeElement) ? document.activeElement.dataset.k : null;
+  const box = prEl('div', 'pr-in');
+  const close = prBtn('✕', 'close', closePractice);
+  close.setAttribute('aria-label', 'Закрыть занятия');
+  const head = prRow(prEl('h2', '', 'Занятия'), close);
+  head.classList.add('pr-head'); head.firstChild.id = 'prTitle';
+  box.append(head);
+
+  if (prLoad !== 'ok') {
+    box.append(prEl('p', '', prLoad === 'newer'
+      ? 'Занятия сохранены более новой версией приложения. Обнови страницу. Данные не тронуты.'
+      : 'Не получается прочитать сохранённые занятия. Данные не тронуты, их можно скачать.'));
+    const row = prRow(prBtn('Скачать данные', 'download', prDownloadRaw, 'pr-main'));
+    row.style.marginTop = '12px';
+    if (prLoad === 'corrupt') row.append(prBtn('Начать заново', 'restart', prStartOver));
+    box.append(row);
+    if (prLoad === 'corrupt') box.append(prEl('p', 'pr-dim', '«Начать заново» отложит старые данные в резервную копию в этом браузере.'));
+    if (prMsg) box.append(prMessageBox());
+  } else {
+    const inst = prState.selectedInstrument;
+    const mine = prState.songs.filter(s => s.instrument === inst);
+    const live = mine.filter(s => !s.archived), archived = mine.filter(s => s.archived);
+    box.append(prRow(...PR_UI_INSTRUMENTS.map(([id, label]) => {
+      const b = prBtn(label, 'inst-' + id, () => {
+        if (id === inst) return;
+        if (prForm && (prForm.id || prForm.type === 'section')) prForm = null; // правка чужой песни; новую песню оставляем
+        prCommit(st => { st.selectedInstrument = id; });
+      }, id === inst ? 'on' : '');
+      b.setAttribute('aria-pressed', String(id === inst));
+      return b;
+    })));
+    if (prMsg && !prForm) box.append(prMessageBox());
+
+    const f = prFocusGoal();
+    if (f) {
+      const card = prEl('div', 'pr-focus');
+      card.append(prEl('div', 'pr-due', prDueLabel(f.g.dueDate)), prEl('div', 'pr-focus-title', f.song.title));
+      if (!f.section.whole) card.append(prEl('div', '', f.section.label));
+      card.append(prEl('div', '', f.g.action));
+      box.append(card);
+    } else {
+      const hint = prEl('p', 'pr-dim', live.length ? 'Выбери главную песню: кнопка «Сделать главной».' : 'Добавь песню, которую договорились выучить. Хватит одного названия.');
+      hint.style.margin = '14px 0';
+      box.append(hint);
+    }
+    if (prForm && prForm.type === 'song' && !prForm.id) box.append(prFormBox());
+    else box.append(prBtn('Добавить песню', 'add', () => prOpenForm({ type: 'song', title: '', due: '' }), live.length ? '' : 'pr-main'));
+    live.forEach(s => box.append(prSongBox(s)));
+
+    if (archived.length) {
+      const t = prBtn('Архив (' + archived.length + ')', 'archive', () => { prShowArchive = !prShowArchive; renderPractice(); });
+      t.setAttribute('aria-expanded', String(prShowArchive));
+      box.append(t);
+      if (prShowArchive) archived.forEach(s => {
+        const a = prEl('div', 'pr-song');
+        a.append(prEl('div', 'pr-song-title', s.title), prRow(prBtn('Вернуть', 'back-' + s.id, () => prArchive(s.id, false))));
+        box.append(a);
+      });
+    }
+  }
+  panel.replaceChildren(box);
+  if (!panel.hidden) {
+    const key = focusKey || active;
+    const el = key && [...panel.querySelectorAll('[data-k]')].find(x => x.dataset.k === key);
+    (el || panel).focus({ preventScroll: !focusKey });
+  }
+}
+
+function openPractice() {
+  // черновик живёт до перезагрузки; без него берём свежие данные — вдруг их поменяла другая вкладка
+  if (!prForm) { loadPractice(); prMsg = null; }
+  document.getElementById('prPanel').hidden = false;
+  document.body.style.overflow = 'hidden';
+  renderPractice();
+}
+function closePractice() {
+  document.getElementById('prPanel').hidden = true;
+  document.body.style.overflow = '';
+  document.getElementById('prOpen').focus({ preventScroll: true });
+}
+document.getElementById('prPanel').addEventListener('keydown', e => {
+  if (e.key === 'Escape') { e.preventDefault(); closePractice(); return; }
+  if (e.key !== 'Tab') return;
+  const items = [...e.currentTarget.querySelectorAll('button, input, select')];
+  const first = items[0], last = items[items.length - 1], cur = document.activeElement;
+  if (e.shiftKey && (cur === first || cur === e.currentTarget)) { e.preventDefault(); last.focus(); }
+  else if (!e.shiftKey && cur === last) { e.preventDefault(); first.focus(); }
+});
 
 loadState();
 loadMyJams();
