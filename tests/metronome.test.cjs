@@ -326,7 +326,7 @@ test('интеграция: щелчки только в звучащих так
     const beat = 60 / bpm, barLen = beat * 4, total = barLen * 8;
     for (let t = 0; t <= total; t += 0.02) { ctx.currentTime = t; p.w.mtrSchedule(); }
     const expected = p.w.mtrClickTimes(bpm, '2-2', 0, 64)
-      .filter(c => startTime + c.bar * barLen < ctx.currentTime + look)
+      .filter(c => startTime + c.time < ctx.currentTime + look)
       .map(c => ({ when: startTime + c.time, accent: c.accent }));
     assert.ok(expected.length > 0, `${bpm}: щелчки есть`);
     assert.equal(clicks.length, expected.length, `${bpm}: число щелчков`);
@@ -488,4 +488,76 @@ test('скрытие вкладки (visibilitychange) и pagehide остана�
   assert.equal(p.val('mtr').running, true);
   p.w.dispatchEvent(new p.w.Event('pagehide'));
   assert.equal(p.val('mtr').running, false, 'pagehide остановил метроном');
+});
+
+// ── В-16 / N-288: метроном ставит по одной доле, «Стоп» и смена темпа гасят поставленное
+test('метроном ставит доли по одной и «Стоп» глушит уже поставленные щелчки', () => {
+  const p = practice({ [PRKEY]: prStateRaw([OLD_SONG], [OLD_SECTION], [OLD_GOAL]) });
+  const ctx = p.w.getCtx();
+  ctx.currentTime = 0;
+  const clicks = [];
+  p.w.metroClick = (when, accent) => {
+    const c = { when, accent, stopped: false };
+    clicks.push(c);
+    return () => { c.stopped = true; };
+  };
+  p.w.mtrStart('s1');
+  assert.equal(clicks.length, 1, 'вперёд ставится только одна доля, а не весь такт');
+  for (let t = 0; t < 3; t += 0.02) { ctx.currentTime = t; p.w.mtrSchedule(); }
+  ctx.currentTime = 3;
+  p.w.mtrSchedule();
+  const future = clicks.filter(c => c.when > ctx.currentTime);
+  assert.ok(future.length > 0, 'на момент стопа есть поставленные будущие щелчки');
+  p.w.mtrStop();
+  assert.ok(future.every(c => c.stopped), '«Стоп» остановил все будущие щелчки');
+  const count = clicks.length;
+  for (let t = 3; t < 9; t += 0.02) { ctx.currentTime = t; p.w.mtrSchedule(); }
+  assert.equal(clicks.length, count, 'после «Стоп» новых щелчков нет');
+});
+
+test('смена темпа останавливает старые щелчки до старта новых', () => {
+  const p = practice({ [PRKEY]: prStateRaw([OLD_SONG], [OLD_SECTION], [OLD_GOAL]) });
+  const ctx = p.w.getCtx();
+  ctx.currentTime = 0;
+  const clicks = [];
+  p.w.metroClick = (when) => {
+    const c = { when, stopped: false };
+    clicks.push(c);
+    return () => { c.stopped = true; };
+  };
+  p.w.mtrSet('s1', { bpm: 40 });
+  p.w.mtrStart('s1');
+  assert.ok(clicks.length >= 1);
+  const old = clicks[clicks.length - 1];
+  p.w.mtrSet('s1', { bpm: 120 });
+  assert.equal(old.stopped, true, 'щелчок старого темпа погашен при смене темпа');
+  assert.equal(p.val('mtr').running, true, 'метроном продолжает играть на новом темпе');
+});
+
+test('metroClick регистрируется в activeStops и снимается по стопу', () => {
+  const { w, val } = open();
+  const ctx = w.getCtx();
+  ctx.currentTime = 0;
+  const stop = w.metroClick(1, false);
+  assert.ok(val('activeStops').has(stop), 'щелчок попал в activeStops');
+  stop();
+  assert.equal(val('activeStops').has(stop), false, 'после стопа снят с учёта');
+});
+
+test('смена инструмента останавливает метроном прежней песни, у барабанов есть блок', () => {
+  const songs = [
+    { id: 's1', title: 'Гитара 1', instrument: 'guitar', archived: false },
+    { id: 's3', title: 'Барабаны', instrument: 'drums', archived: false },
+  ];
+  const sections = songs.map((s, i) => ({ id: 'sec' + i, songId: s.id, label: 'Целиком', whole: true }));
+  const goals = songs.map((s, i) => ({ id: 'g' + i, instrument: s.instrument, sectionId: 'sec' + i,
+    action: 'Сыграть целиком', kind: 'practice', dueDate: null, stage: 'start', status: 'active', helperSongIds: [] }));
+  const p = practice({ [PRKEY]: prStateRaw(songs, sections, goals) });
+  p.click('Старт');
+  assert.equal(p.val('mtr').running, true);
+  p.click('🥁 Барабаны');
+  assert.equal(p.val('mtr').running, false, 'смена инструмента погасила метроном прежней песни');
+  assert.ok(p.d.querySelector('#prPanel .pr-metro[data-song="s3"]'), 'у барабанов есть блок метронома');
+  assert.equal([...p.d.querySelectorAll('#prPanel button')].some(b => b.textContent.trim() === 'Стоп'), false,
+    'скрытого «Стоп» прежней песни на экране нет');
 });

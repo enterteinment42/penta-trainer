@@ -1280,6 +1280,17 @@ function metroClick(when, accent) {
   g.gain.exponentialRampToValueAtTime(0.0001, when + 0.05);
   osc.connect(g); g.connect(dest);
   osc.start(when); osc.stop(when + 0.06);
+  const stop = () => {
+    if (!activeStops.has(stop)) return;
+    activeStops.delete(stop);
+    const t = ctx.currentTime;
+    try { g.gain.cancelScheduledValues(t); g.gain.setValueAtTime(0.0001, t); } catch(e) {}
+    try { osc.stop(t); } catch(e) {}
+    try { osc.disconnect(); g.disconnect(); } catch(e) {}
+  };
+  activeStops.add(stop);
+  setTimeout(() => { activeStops.delete(stop); }, Math.max(0, (when - ctx.currentTime) * 1000) + 200);
+  return stop;
 }
 
 // ── Ритм-секция (бас + барабаны), Web Audio без семплов ──
@@ -4379,7 +4390,7 @@ function mtrSet(songId, props) {
 // Все времена щелчков считаются от mtr.startTime, а не от setTimeout: тишина не сдвигает сетку.
 const MTR_LOOKAHEAD = 0.25; // секунды, на сколько вперёд планируем такты
 var mtr = { running: false, songId: null, bpm: MTR_DEFAULT_BPM, mode: 'none',
-  bar: 0, nextBarTime: 0, timer: null, startTime: 0 };
+  bar: 0, beat: 0, nextBeatTime: 0, timer: null, startTime: 0, clicks: [] };
 var mtrTaps = []; // отметки времени «Настучать»; сбрасываются паузой и закрытием панели
 
 function mtrStart(songId) {
@@ -4391,7 +4402,7 @@ function mtrStart(songId) {
   const s = mtrSettings(song), ctx = getCtx();
   const startTime = ctx.currentTime + 0.1;
   mtr = { running: true, songId, bpm: s.bpm, mode: s.mode,
-    bar: 0, nextBarTime: startTime, timer: null, startTime };
+    bar: 0, beat: 0, nextBeatTime: startTime, timer: null, startTime, clicks: [] };
   mtrSchedule();
   mtr.timer = setInterval(() => { mtrSchedule(); mtrVisual(); }, 50);
   mtrVisual();
@@ -4399,25 +4410,33 @@ function mtrStart(songId) {
 
 function mtrStop() {
   if (mtr && mtr.timer != null) clearInterval(mtr.timer);
+  if (mtr && mtr.clicks) {
+    for (const c of mtr.clicks) { try { if (typeof c.stop === 'function') c.stop(); } catch(e) {} }
+  }
   mtr = { running: false, songId: null, bpm: MTR_DEFAULT_BPM, mode: 'none',
-    bar: 0, nextBarTime: 0, timer: null, startTime: 0 };
+    bar: 0, beat: 0, nextBeatTime: 0, timer: null, startTime: 0, clicks: [] };
   mtrVisual();
 }
 
-// Планирует такты, попадающие в окно просмотра вперёд. Вызывается таймером и тестами.
+// Планирует доли, попадающие в окно просмотра вперёд. Вызывается таймером и тестами.
+// Ставим по одной доле: «Стоп» глушит всё поставленное, а не хвост такта.
 function mtrSchedule() {
   if (!mtr.running) return;
-  const ctx = getCtx(), beat = mtrBeatLen(mtr.bpm), barLen = beat * MTR_BEATS_PER_BAR;
-  while (mtr.nextBarTime < ctx.currentTime + MTR_LOOKAHEAD) {
-    const bar = mtr.bar;
+  const ctx = getCtx(), beat = mtrBeatLen(mtr.bpm);
+  while (mtr.nextBeatTime < ctx.currentTime + MTR_LOOKAHEAD) {
+    const idx = mtr.beat;
+    const bar = Math.floor(idx / MTR_BEATS_PER_BAR);
+    const b = idx % MTR_BEATS_PER_BAR;
+    const when = mtr.startTime + idx * beat;
     if (!mtrBarSilent(mtr.mode, bar)) {
-      for (let b = 0; b < MTR_BEATS_PER_BAR; b++) {
-        metroClick(mtr.startTime + ((bar * MTR_BEATS_PER_BAR) + b) * beat, b === 0);
-      }
+      const stop = metroClick(when, b === 0);
+      if (typeof stop === 'function') mtr.clicks.push({ stop, until: when + 0.3 });
     }
-    mtr.bar = bar + 1;
-    mtr.nextBarTime = mtr.startTime + mtr.bar * barLen;
+    mtr.beat = idx + 1;
+    mtr.bar = Math.floor(mtr.beat / MTR_BEATS_PER_BAR);
+    mtr.nextBeatTime = mtr.startTime + mtr.beat * beat;
   }
+  mtr.clicks = mtr.clicks.filter(c => c.until > ctx.currentTime);
 }
 
 // Подсветка долей: в звучащем такте горит только текущая доля, в тишине — ни одной.
@@ -4779,6 +4798,7 @@ function renderPractice(focusKey) {
     box.append(prRow(...PR_UI_INSTRUMENTS.map(([id, label]) => {
       const b = prBtn(label, 'inst-' + id, () => {
         if (id === inst) return;
+        mtrStop(); // при смене инструмента прежний метроном не должен играть скрыто
         prCommit(st => { st.selectedInstrument = id; },
           () => { if (prForm && (prForm.id || prForm.type === 'section')) prForm = null; }); // правка чужой песни; новую песню оставляем
       }, id === inst ? 'on' : '');
